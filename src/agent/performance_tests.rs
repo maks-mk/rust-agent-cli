@@ -107,6 +107,7 @@ fn responses_request_keeps_raw_continuation_and_non_string_tool_results() {
 fn taking_assistant_payload_preserves_tool_calls_and_reasoning() {
     let output = vec![json!({"type":"message","content":[{"type":"output_text","text":"answer"}]})];
     let mut completion = Completion {
+        summary_complete: true,
         text: "answer".into(),
         reasoning: "reasoning".into(),
         calls: vec![ToolCall {

@@ -213,8 +213,7 @@ async fn image_tool_sends_visual_parts_after_all_parallel_tool_replies() {
 #[tokio::test]
 async fn compression_omits_image_payload_and_retains_complete_latest_group() {
     for retain_images in [false, true] {
-        let mut api =
-            MockApi::start(vec![sse(vec![delta(json!({"content":"Short summary"}))])]).await;
+        let mut api = MockApi::start(vec![finished_summary("Short summary")]).await;
         let user = json!({"role":"user", "content":"Inspect sample.png"});
         let group = vec![
             json!({"role":"assistant", "content":"", "tool_calls":[{"id":"image", "type":"function", "function":{"name":"read_images", "arguments":"{\"paths\":\"sample.png\"}"}}]}),

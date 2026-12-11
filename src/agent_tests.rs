@@ -790,7 +790,7 @@ fn long_history() -> Vec<Value> {
 #[tokio::test]
 async fn compression_is_private_syncs_history_and_preserves_parallel_tool_pairs() {
     let mut api = MockApi::start(vec![
-        sse(vec![delta(json!({"reasoning_content":"private reasoning", "content":"Summary of earlier work"})), usage(6000, 20)]),
+        sse(vec![delta(json!({"reasoning_content":"private reasoning", "content":"Summary of earlier work"})), json!({"choices":[{"delta":{},"finish_reason":"stop"}]}), usage(6000, 20)]),
         sse(vec![delta(json!({"content":"Final answer"})), usage(1000, 3)]),
     ]).await;
     api.cfg.context_tokens = 1;
@@ -871,13 +871,8 @@ async fn compression_marks_lossy_boundaries_and_preserves_labels_on_recompressio
         "Recorded state and evidence\n[reported] Earlier results; checks unknown.",
         "Recorded state and evidence\n[reported/prior-summary] [reported] Earlier results; checks unknown.",
     ];
-    let mut api = MockApi::start(
-        memories
-            .iter()
-            .map(|text| sse(vec![delta(json!({"content":text}))]))
-            .collect(),
-    )
-    .await;
+    let mut api =
+        MockApi::start(memories.iter().map(|text| finished_summary(text)).collect()).await;
     let mut original = long_history();
     let latest_user = original.last().unwrap().clone();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -936,9 +931,9 @@ async fn compression_marks_lossy_boundaries_and_preserves_labels_on_recompressio
 
 #[tokio::test]
 async fn repeated_compression_uses_latest_request_as_reference_and_merges_prior_memory() {
-    let mut api = MockApi::start(vec![sse(vec![delta(json!({
-        "content":"Changes made; verification pending."
-    }))])])
+    let mut api = MockApi::start(vec![finished_summary(
+        "Changes made; verification pending.",
+    )])
     .await;
     let original = vec![
         json!({"role":"user", "content":format!("{CONTEXT_SUMMARY_PREFIX}{}", "Prior decisions; tests not run. ".repeat(100))}),
@@ -971,8 +966,7 @@ async fn repeated_compression_uses_latest_request_as_reference_and_merges_prior_
 
 #[tokio::test]
 async fn compression_without_user_request_keeps_reference_empty() {
-    let mut api =
-        MockApi::start(vec![sse(vec![delta(json!({"content":"Earlier results"}))])]).await;
+    let mut api = MockApi::start(vec![finished_summary("Earlier results")]).await;
     let original = vec![
         json!({"role":"assistant", "content":"Earlier results ".repeat(500)}),
         json!({"role":"assistant", "content":"Current state"}),
@@ -994,7 +988,7 @@ async fn compression_without_user_request_keeps_reference_empty() {
 async fn measured_prompt_growth_triggers_compression_after_tools() {
     let mut api = MockApi::start(vec![
         sse(vec![delta(json!({"tool_calls":[{"index":0, "id":"read", "function":{"name":"read_file", "arguments":"{\"path\":\"note.txt\"}"}}]})), usage(20_000, 5)]),
-        sse(vec![delta(json!({"content":"Earlier work summary"})), usage(4000, 10)]),
+        sse(vec![delta(json!({"content":"Earlier work summary"})), json!({"choices":[{"delta":{},"finish_reason":"stop"}]}), usage(4000, 10)]),
         sse(vec![delta(json!({"content":"Done"})), usage(1500, 2)]),
     ]).await;
     api.cfg.context_tokens = 20_000;
@@ -1062,8 +1056,8 @@ async fn failed_compression_preserves_history_and_clears_status() {
             usage(500, 1),
             json!({"error":{"message":"summary failure"}}),
         ]),
-        sse(vec![delta(json!({"content":" "}))]),
-        sse(vec![delta(json!({"content":"not shorter ".repeat(2000)}))]),
+        finished_summary(" "),
+        finished_summary(&"not shorter ".repeat(2000)),
         "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into(),
     ] {
         let mut api = MockApi::start(vec![response]).await;
@@ -1085,6 +1079,93 @@ async fn failed_compression_preserves_history_and_clears_status() {
             }
         }
         assert_eq!(active, [true, false]);
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_compression_preserves_history_without_retrying() {
+    for reason in [
+        Some("length"),
+        Some("content_filter"),
+        Some("tool_calls"),
+        Some("unknown"),
+        None,
+    ] {
+        let mut api = MockApi::start(vec![sse(vec![
+            delta(json!({"content":"Only the beginning of the summary"})),
+            json!({"choices":[{"delta":{}, "finish_reason":reason}]}),
+        ])])
+        .await;
+        api.cfg.context_tokens = 1;
+        let original = long_history();
+        let mut mirrored = original.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &api.cfg,
+            original.clone(),
+            &tx,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(tokio::sync::Mutex::new(McpManager::default())),
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("did not confirm a complete summary"),
+            "{reason:?}: {error}"
+        );
+        assert_eq!(api.requests().await.len(), 1, "summary must not be retried");
+        let mut active = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ContextCompression { active: running } = &event {
+                active.push(*running);
+            }
+            assert!(!matches!(
+                &event,
+                AgentEvent::Sync(_) | AgentEvent::Text(_) | AgentEvent::Reasoning(_)
+            ));
+            apply_history_event(&mut mirrored, event);
+        }
+        assert_eq!(mirrored, original);
+        assert_eq!(active, [true, false]);
+    }
+}
+
+#[tokio::test]
+async fn responses_compression_requires_completed_event() {
+    for completed in [false, true] {
+        let event = if completed {
+            json!({"type":"response.completed", "response":{"output":[{
+                "type":"message", "content":[{"type":"output_text", "text":"Full summary"}]
+            }]}})
+        } else {
+            json!({"type":"response.incomplete", "response":{
+                "incomplete_details":{"reason":"max_output_tokens"}
+            }})
+        };
+        let mut api = MockApi::start(vec![sse(vec![
+            json!({"type":"response.output_text.delta", "delta":"Full summary"}),
+            event,
+        ])])
+        .await;
+        api.cfg.api_mode = ApiMode::Responses;
+        let original = long_history();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx).await;
+        if completed {
+            let history = result.unwrap().unwrap();
+            assert!(history[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Full summary"));
+            assert_eq!(history[1], original[2]);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete response"));
+        }
+        assert_eq!(api.requests().await.len(), 1);
     }
 }
 
@@ -1113,6 +1194,13 @@ async fn cancelling_compression_clears_status_without_syncing_history() {
         AgentEvent::ContextCompression { active: false }
     ));
     assert!(rx.try_recv().is_err());
+}
+
+fn finished_summary(text: &str) -> String {
+    sse(vec![
+        delta(json!({"content":text})),
+        json!({"choices":[{"delta":{}, "finish_reason":"stop"}]}),
+    ])
 }
 
 fn sse(chunks: Vec<Value>) -> String {

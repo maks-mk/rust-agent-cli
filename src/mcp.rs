@@ -21,6 +21,10 @@ use tokio::time::timeout;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TOOL_PAGES: usize = 100;
+const MAX_DISCOVERED_TOOLS: usize = 1_024;
+const MAX_DISCOVERY_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_TOOL_RESULT_CHARS: usize = 50_000;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const STDERR_TAIL_LINES: usize = 8;
@@ -131,6 +135,7 @@ struct ToolBinding {
 }
 
 struct StdioServer {
+    key: String,
     _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -218,6 +223,7 @@ impl StdioServer {
         let stderr_drain = drain_stderr(stderr, stderr_tail.clone());
 
         let mut server = Self {
+            key: key.to_owned(),
             _child: child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -262,7 +268,7 @@ impl StdioServer {
         }))?;
         message.push(b'\n');
         if !self.usable {
-            bail!("MCP connection interrupted; restart the session to reconnect (request not retried)");
+            bail!("MCP connection interrupted; it will reconnect on the next turn (request not retried)");
         }
         let mut operation = StdioOperation {
             child: &mut self._child,
@@ -282,7 +288,7 @@ impl StdioServer {
 
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         if !self.usable {
-            bail!("MCP connection interrupted; restart the session to reconnect (request not retried)");
+            bail!("MCP connection interrupted; it will reconnect on the next turn (request not retried)");
         }
         self.next_id += 1;
         let request_id = self.next_id;
@@ -364,6 +370,10 @@ impl McpServer {
         }
     }
 
+    fn needs_reconnect(&self) -> bool {
+        matches!(self, Self::Stdio(server) if !server.usable)
+    }
+
     async fn close(&mut self) {
         if let Self::Http(server) = self {
             // Best effort: session cleanup must not prevent the application exiting.
@@ -372,9 +382,26 @@ impl McpServer {
     }
 
     async fn list_tools(&mut self, server_key: &str) -> Result<Vec<(String, String, Value)>> {
+        self.list_tools_with_timeout(server_key, MCP_DISCOVERY_TIMEOUT)
+            .await
+    }
+
+    async fn list_tools_with_timeout(
+        &mut self,
+        server_key: &str,
+        discovery_timeout: Duration,
+    ) -> Result<Vec<(String, String, Value)>> {
+        timeout(discovery_timeout, self.list_tool_pages(server_key))
+            .await
+            .map_err(|_| anyhow!("MCP tool discovery timed out for server '{server_key}'"))?
+    }
+
+    async fn list_tool_pages(&mut self, server_key: &str) -> Result<Vec<(String, String, Value)>> {
         let mut output = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        let mut seen_cursors = HashSet::new();
+        let mut total_bytes = 0usize;
+        for _ in 0..MAX_TOOL_PAGES {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
@@ -384,7 +411,14 @@ impl McpServer {
                 .await
                 .with_context(|| format!("could not list tools from MCP server '{server_key}'"))?;
 
+            total_bytes += serde_json::to_vec(&result)?.len();
+            if total_bytes > MAX_DISCOVERY_BYTES {
+                bail!("MCP tool discovery exceeds {MAX_DISCOVERY_BYTES} bytes for server '{server_key}'");
+            }
             if let Some(tools) = result.get("tools").and_then(Value::as_array) {
+                if tools.len() > MAX_DISCOVERED_TOOLS - output.len() {
+                    bail!("MCP tool discovery exceeds {MAX_DISCOVERED_TOOLS} tools for server '{server_key}'");
+                }
                 for tool in tools {
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
@@ -409,15 +443,20 @@ impl McpServer {
                 }
             }
 
-            cursor = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if cursor.is_none() {
-                break;
-            }
+            cursor = match result.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(output),
+                Some(Value::String(next)) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        bail!("MCP tool discovery returned a repeated cursor for server '{server_key}'");
+                    }
+                    Some(next.clone())
+                }
+                _ => {
+                    bail!("MCP tool discovery returned an invalid cursor for server '{server_key}'")
+                }
+            };
         }
-        Ok(output)
+        bail!("MCP tool discovery exceeds {MAX_TOOL_PAGES} pages for server '{server_key}'")
     }
 }
 
@@ -474,8 +513,31 @@ impl McpManager {
         if self.snapshot.as_ref() != Some(&snapshot) {
             self.shutdown().await;
             self.snapshot = Some(snapshot);
-        } else if self.loaded {
-            return;
+        } else {
+            // Reconnect only interrupted stdio servers; keep healthy sessions and trust.
+            let mut disconnected = Vec::new();
+            for (index, server) in self.servers.iter().enumerate() {
+                if server.needs_reconnect() {
+                    disconnected.push(index);
+                }
+            }
+            for index in disconnected.into_iter().rev() {
+                let mut server = self.servers.remove(index);
+                if let McpServer::Stdio(stdio) = &server {
+                    self.processed_servers.remove(&stdio.key);
+                }
+                server.close().await;
+                self.tools.retain(|tool| tool.server_index != index);
+                for tool in &mut self.tools {
+                    if tool.server_index > index {
+                        tool.server_index -= 1;
+                    }
+                }
+                self.loaded = false;
+            }
+            if self.loaded {
+                return;
+            }
         }
         let config: Value = match serde_json::from_str(&text) {
             Ok(v) => v,

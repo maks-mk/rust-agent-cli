@@ -351,6 +351,8 @@ impl Drop for UsageReport<'_> {
 }
 
 struct Completion {
+    /// Explicit natural completion, required before replacing history with a summary.
+    summary_complete: bool,
     text: String,
     reasoning: String,
     calls: Vec<ToolCall>,
@@ -834,6 +836,9 @@ async fn compress_context(
     let completion = completion_with_retries(client, cfg, &message_refs, None, tx)
         .await
         .map_err(|error| anyhow!("context compression failed: {error}"))?;
+    if !completion.summary_complete {
+        bail!("context compression failed: provider did not confirm a complete summary");
+    }
     let text = completion.text.trim();
     if text.is_empty() || !completion.calls.is_empty() {
         bail!("context compression failed: provider returned no usable summary");
@@ -1186,6 +1191,7 @@ async fn stream_completion(
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut responses_output_items: Option<Vec<Value>> = None;
     let mut finished = false;
+    let mut summary_complete = false;
     let mut received_bytes = 0;
 
     'outer: while let Some(chunk) = tokio::time::timeout(MODEL_IDLE_TIMEOUT, stream.next())
@@ -1274,6 +1280,7 @@ async fn stream_completion(
                             responses_output_items = Some(output);
                         }
                         finished = true;
+                        summary_complete = true;
                         // This is the terminal Responses event. Relays can keep
                         // the HTTP connection open after delivering final usage.
                         break 'outer;
@@ -1296,11 +1303,12 @@ async fn stream_completion(
                 continue;
             }
 
-            if v["choices"][0]["finish_reason"]
+            if let Some(reason) = v["choices"][0]["finish_reason"]
                 .as_str()
-                .is_some_and(|reason| !reason.is_empty())
+                .filter(|reason| !reason.is_empty())
             {
                 finished = true;
+                summary_complete = reason == "stop";
             }
 
             let Some(delta) = v
@@ -1399,6 +1407,7 @@ async fn stream_completion(
     }
     usage.complete = true;
     Ok(Completion {
+        summary_complete,
         text,
         reasoning: reasoning_text,
         calls,

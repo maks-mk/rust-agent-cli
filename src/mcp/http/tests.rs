@@ -187,6 +187,137 @@ impl Drop for TestConfig {
     }
 }
 
+async fn discovery_server(pages: Vec<Value>) -> (Mock, McpServer) {
+    let mut replies = vec![Reply::initialize(1, None), Reply::status("202 Accepted")];
+    replies.extend(pages.into_iter().enumerate().map(|(index, result)| {
+        Reply::json(json!({"jsonrpc":"2.0", "id":index + 2, "result":result}))
+    }));
+    let mock = Mock::start(replies).await;
+    let server = HttpServer::connect(&json!({"url":mock.url})).await.unwrap();
+    (mock, McpServer::Http(server))
+}
+
+#[tokio::test]
+async fn tool_discovery_accepts_limits_and_forwards_opaque_cursors() {
+    let count = crate::mcp::MAX_TOOL_PAGES;
+    let mut pages: Vec<_> = (0..count)
+        .map(|index| json!({"tools":[], "nextCursor":format!("opaque cursor {index}")}))
+        .collect();
+    pages[count - 1] = json!({"tools": (0..crate::mcp::MAX_DISCOVERED_TOOLS)
+        .map(|index| json!({"name":format!("tool{index}"), "inputSchema":{"type":"object"}}))
+        .collect::<Vec<_>>()});
+    let (mock, mut server) = discovery_server(pages).await;
+    let tools = server.list_tools("remote").await.unwrap();
+    assert_eq!(tools.len(), crate::mcp::MAX_DISCOVERED_TOOLS);
+    let requests = mock.finish().await;
+    assert_eq!(requests.len(), count + 2);
+    assert_eq!(requests[2].body["params"], json!({}));
+    for index in 1..count {
+        assert_eq!(
+            requests[index + 2].body["params"]["cursor"],
+            format!("opaque cursor {}", index - 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_discovery_rejects_cursor_cycles_and_malformed_cursors() {
+    for (pages, expected) in [
+        (
+            vec![
+                json!({"tools":[], "nextCursor":"same"}),
+                json!({"tools":[], "nextCursor":"same"}),
+            ],
+            "repeated cursor",
+        ),
+        (vec![json!({"tools":[], "nextCursor":12})], "invalid cursor"),
+    ] {
+        let count = pages.len();
+        let (mock, mut server) = discovery_server(pages).await;
+        let error = server.list_tools("remote").await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(mock.finish().await.len(), count + 2);
+    }
+}
+
+#[tokio::test]
+async fn tool_discovery_stops_at_page_limit_with_unique_cursors() {
+    let count = crate::mcp::MAX_TOOL_PAGES;
+    let pages = (0..count)
+        .map(|index| json!({"tools":[], "nextCursor":index.to_string()}))
+        .collect();
+    let (mock, mut server) = discovery_server(pages).await;
+    let error = server.list_tools("remote").await.unwrap_err();
+    assert!(error.to_string().contains("exceeds 100 pages"), "{error}");
+    assert_eq!(mock.finish().await.len(), count + 2);
+}
+
+#[tokio::test]
+async fn tool_discovery_limits_total_tools_across_pages() {
+    let tools: Vec<_> = (0..crate::mcp::MAX_DISCOVERED_TOOLS / 2)
+        .map(|index| json!({"name":format!("tool{index}")}))
+        .collect();
+    let (mock, mut server) = discovery_server(vec![
+        json!({"tools":tools, "nextCursor":"second"}),
+        json!({"tools":tools, "nextCursor":"third"}),
+        json!({"tools":[{"name":"overflow"}]}),
+    ])
+    .await;
+    let error = server.list_tools("remote").await.unwrap_err();
+    assert!(error.to_string().contains("exceeds 1024 tools"), "{error}");
+    assert_eq!(mock.finish().await.len(), 5);
+}
+
+#[tokio::test]
+async fn tool_discovery_limits_total_bytes_across_pages() {
+    let padding = "x".repeat(crate::mcp::MAX_DISCOVERY_BYTES / 2);
+    let (mock, mut server) = discovery_server(vec![
+        json!({"tools":[], "padding":padding, "nextCursor":"second"}),
+        json!({"tools":[], "padding":padding}),
+    ])
+    .await;
+    let error = server.list_tools("remote").await.unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds 8388608 bytes"),
+        "{error}"
+    );
+    assert_eq!(mock.finish().await.len(), 4);
+}
+
+#[tokio::test]
+async fn tool_discovery_deadline_covers_waiting_for_next_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        for reply in [Reply::initialize(1, None), Reply::status("202 Accepted")] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _request = read_request(&mut socket).await;
+            let body = reply.chunks.concat();
+            let headers = format!("HTTP/1.1 {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", reply.status, body.len());
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request.body["method"], "tools/list");
+        let mut byte = [0];
+        let _ = socket.read(&mut byte).await;
+    });
+    let mut server = McpServer::Http(HttpServer::connect(&json!({"url":url})).await.unwrap());
+    let result = timeout(
+        Duration::from_secs(5),
+        server.list_tools_with_timeout("remote", Duration::from_millis(100)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        result.to_string().contains("tool discovery timed out"),
+        "{result}"
+    );
+    task.abort();
+}
+
 #[tokio::test]
 async fn cancelled_loading_retries_only_unfinished_servers() {
     for keep_first in [false, true] {
