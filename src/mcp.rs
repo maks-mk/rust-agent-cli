@@ -358,19 +358,19 @@ impl StdioServer {
 }
 
 enum McpServer {
-    Stdio(StdioServer),
-    Http(http::HttpServer),
+    Stdio(Box<StdioServer>),
+    Http(Box<http::HttpServer>),
 }
 
 impl McpServer {
     async fn connect(key: &str, config: &Value, root: &Path, config_path: &Path) -> Result<Self> {
         match server_transport(config) {
-            "stdio" => Ok(Self::Stdio(
+            "stdio" => Ok(Self::Stdio(Box::new(
                 StdioServer::spawn(key, config, root, config_path).await?,
-            )),
-            "http" | "streamable-http" | "streamable_http" => {
-                Ok(Self::Http(http::HttpServer::connect(config).await?))
-            }
+            ))),
+            "http" | "streamable-http" | "streamable_http" => Ok(Self::Http(Box::new(
+                http::HttpServer::connect(config).await?,
+            ))),
             transport => bail!("unsupported MCP transport '{transport}' (use stdio or http)"),
         }
     }
@@ -501,7 +501,7 @@ impl McpManager {
 
     #[cfg(test)]
     async fn ensure_loaded(&mut self, config_dir: &Path, root: &Path) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::agent::event_channel();
         drop(rx);
         self.load_pending(config_dir, root, &tx).await;
     }
@@ -594,10 +594,12 @@ impl McpManager {
                     *allowed
                 } else {
                     let (reply, response) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(AgentEvent::McpApproval {
-                        prompt: server_approval_prompt(&path, root, key, entry),
-                        reply,
-                    });
+                    let _ = tx
+                        .send(AgentEvent::McpApproval {
+                            prompt: server_approval_prompt(&path, root, key, entry),
+                            reply,
+                        })
+                        .await;
                     let Ok(answer) = response.await else {
                         return;
                     };

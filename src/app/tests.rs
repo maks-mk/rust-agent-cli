@@ -83,8 +83,8 @@ fn usage(prompt: u64, completion: u64, cached: Option<u64>) -> TokenUsage {
     }
 }
 
-fn app() -> (App, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+fn app() -> (App, agent::Rx) {
+    let (tx, rx) = crate::agent::event_channel();
     (App::new(config(), tx).expect("app"), rx)
 }
 
@@ -374,7 +374,7 @@ fn configured_auto_approval_initializes_session_and_remains_toggleable() {
     for enabled in [false, true] {
         let mut cfg = config();
         cfg.auto_approve = enabled;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let mut app = App::new(cfg, tx).expect("app");
         assert_eq!(app.auto.load(Ordering::Relaxed), enabled);
         app.command("/auto");
@@ -473,7 +473,7 @@ fn token_usage_survives_restart_and_session_switch() {
         let mut cfg = config();
         cfg.config_dir = dir.path().to_path_buf();
         cfg.root = std::env::current_dir().unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let mut app = App::new(cfg.clone(), tx).unwrap();
         let id = app.session.id.clone();
         app.on_agent(AgentEvent::UsageStart);
@@ -496,7 +496,7 @@ fn token_usage_survives_restart_and_session_switch() {
             ]));
         }
         drop(app);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let mut restored = App::new(cfg, tx).unwrap();
         for switched in [false, true] {
             if switched {
@@ -531,7 +531,7 @@ fn token_usage_is_autosaved_before_history_changes() {
     let dir = tempfile::tempdir_in("target").unwrap();
     let mut cfg = config();
     cfg.config_dir = dir.path().to_path_buf();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let mut app = App::new(cfg.clone(), tx).unwrap();
     app.on_agent(AgentEvent::UsageStart);
     app.on_agent(AgentEvent::Usage {
@@ -543,7 +543,7 @@ fn token_usage_is_autosaved_before_history_changes() {
         limit: cfg.context_tokens,
     });
     drop(app);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let restored = App::new(cfg, tx).unwrap();
     assert_eq!(restored.token_usage.total_tokens, 14);
     assert_eq!(restored.token_usage.cached_tokens, 2);
@@ -557,7 +557,7 @@ fn usage_audit_legacy_history_remains_incomplete_after_new_requests() {
         let dir = tempfile::tempdir_in("target").unwrap();
         let mut cfg = config();
         cfg.config_dir = dir.path().to_path_buf();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let mut app = App::new(cfg.clone(), tx).unwrap();
         app.history = vec![
             json!({"role": "user", "content": "legacy history"}),
@@ -574,7 +574,7 @@ fn usage_audit_legacy_history_remains_incomplete_after_new_requests() {
         saved.as_object_mut().unwrap().remove("token_usage");
         saved.as_object_mut().unwrap().remove("context_tokens");
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let mut restored = App::new(cfg.clone(), tx).unwrap();
         if via_switch {
             assert!(restored.switch_session(&id).unwrap());
@@ -596,7 +596,7 @@ fn usage_audit_legacy_history_remains_incomplete_after_new_requests() {
         assert!(!restored.token_usage.cache_is_complete());
         restored.persist_current_session().unwrap();
         drop(restored);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let reopened = App::new(cfg, tx).unwrap();
         assert_eq!(reopened.token_usage.total_tokens, 14);
         assert!(!reopened.token_usage.is_complete());
@@ -628,10 +628,10 @@ fn usage_sums_every_request_of_the_chat() {
 
 #[tokio::test]
 async fn usage_audit_shutdown_saves_the_aborted_requests_last_usage() {
-    struct FinalUsage(Tx);
-    impl Drop for FinalUsage {
+    struct FinalUsage<'a>(Option<tokio::sync::mpsc::Permit<'a, AgentEvent>>);
+    impl Drop for FinalUsage<'_> {
         fn drop(&mut self) {
-            let _ = self.0.send(AgentEvent::Usage {
+            self.0.take().unwrap().send(AgentEvent::Usage {
                 usage: usage(7, 3, Some(3)),
                 complete: false,
             });
@@ -648,17 +648,23 @@ async fn usage_audit_shutdown_saves_the_aborted_requests_last_usage() {
     let tx = app.tx.clone();
     let (ready, started) = oneshot::channel();
     app.task = Some(tokio::spawn(async move {
-        let _usage = FinalUsage(tx);
+        let _usage = FinalUsage(Some(tx.reserve().await.unwrap()));
+        while tx.capacity() > 0 {
+            tx.try_send(AgentEvent::ToolCount(1)).unwrap();
+        }
         let _ = ready.send(());
-        std::future::pending::<()>().await;
+        tx.send(AgentEvent::ToolCount(2)).await.unwrap();
     }));
     started.await.unwrap();
-    app.shutdown(&mut rx).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), app.shutdown(&mut rx))
+        .await
+        .expect("shutdown must abort a blocked sender before draining the queue")
+        .unwrap();
     assert_eq!(app.token_usage.total_tokens, 24);
     assert_eq!(app.token_usage.cached_tokens, 5);
     assert!(!app.token_usage.is_complete());
     drop(app);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let restored = App::new(cfg, tx).unwrap();
     assert_eq!(restored.token_usage.total_tokens, 24);
     assert_eq!(restored.token_usage.cached_tokens, 5);
@@ -783,7 +789,7 @@ fn clear_resets_the_history_mark_for_an_interrupted_turn() {
 
 #[tokio::test]
 async fn cancel_consumes_synced_tool_history_without_rollback() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let mut app = App::new(config(), tx.clone()).unwrap();
     app.history = vec![json!({"role":"user", "content":"write files"})];
     app.history_mark = 0;
@@ -793,7 +799,7 @@ async fn cancel_consumes_synced_tool_history_without_rollback() {
         json!({"role":"assistant", "content":"", "tool_calls":[{"id":"first", "type":"function", "function":{"name":"write_file", "arguments":"{}"}}]}),
         json!({"role":"tool", "tool_call_id":"first", "content":"Wrote file"}),
     ];
-    tx.send(AgentEvent::Sync(history.clone())).unwrap();
+    tx.try_send(AgentEvent::Sync(history.clone())).unwrap();
     app.cancel();
     app.finish_cancel(&mut rx).await;
     assert_eq!(app.history, history);
@@ -802,7 +808,7 @@ async fn cancel_consumes_synced_tool_history_without_rollback() {
 
 #[tokio::test]
 async fn cancel_preserves_synced_image_message_without_restoring_user_draft() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let mut app = App::new(config(), tx.clone()).unwrap();
     app.history = vec![json!({"role":"user", "content":"inspect image"})];
     app.history_mark = 0;
@@ -816,7 +822,7 @@ async fn cancel_preserves_synced_image_message_without_restoring_user_draft() {
             {"type":"image_url", "image_url":{"url":"data:image/png;base64,test"}}
         ]}),
     ];
-    tx.send(AgentEvent::Sync(history.clone())).unwrap();
+    tx.try_send(AgentEvent::Sync(history.clone())).unwrap();
     app.cancel();
     app.finish_cancel(&mut rx).await;
     assert_eq!(app.history, history);
@@ -826,7 +832,7 @@ async fn cancel_preserves_synced_image_message_without_restoring_user_draft() {
 
 #[test]
 fn cancelled_request_keeps_its_partial_usage() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let mut app = App::new(config(), tx.clone()).expect("app");
     app.on_agent(AgentEvent::UsageStart);
     app.on_agent(AgentEvent::Usage {
@@ -835,7 +841,7 @@ fn cancelled_request_keeps_its_partial_usage() {
     });
     app.on_agent(AgentEvent::UsageStart);
     app.cancel();
-    tx.send(AgentEvent::Usage {
+    tx.try_send(AgentEvent::Usage {
         usage: usage(7, 3, None),
         complete: false,
     })
@@ -960,7 +966,7 @@ fn tool_ui_survives_restart_and_session_switch_without_raw_results() {
     let history = app.history.clone();
     drop(app);
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let mut restored = App::new(cfg, tx).unwrap();
     for switched in [false, true] {
         if switched {
@@ -1020,7 +1026,7 @@ fn context_summary_stays_private_after_restart_and_session_switch() {
     app.persist_current_session().unwrap();
     drop(app);
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let mut restored = App::new(cfg, tx).unwrap();
     for switched in [false, true] {
         if switched {
@@ -1066,7 +1072,7 @@ fn session_models_are_not_restored_or_persisted() {
     std::fs::write(&previous_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     cfg.model = "configured-model".into();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let mut restored = App::new(cfg.clone(), tx).unwrap();
     assert_eq!(restored.session.id, previous_id);
     assert_eq!(restored.cfg.model, "configured-model");
@@ -1092,7 +1098,7 @@ fn session_models_are_not_restored_or_persisted() {
     }
     drop(restored);
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let restarted = App::new(cfg, tx).unwrap();
     assert_eq!(restarted.cfg.model, "configured-model");
 }
@@ -1104,7 +1110,7 @@ fn app_restores_the_last_session_after_restart() {
     let mut cfg = config();
     cfg.config_dir = dir.path().to_path_buf();
     cfg.root = workspace.clone();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let old_id;
     {
         let mut app = App::new(cfg, tx).expect("first app");
@@ -1118,7 +1124,7 @@ fn app_restores_the_last_session_after_restart() {
     let mut cfg = config();
     cfg.config_dir = dir.path().to_path_buf();
     cfg.root = workspace;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let app = App::new(cfg, tx).expect("restored app");
     assert_eq!(app.session.id, old_id);
     assert_eq!(app.session.title, "Persistent session");
@@ -1290,11 +1296,24 @@ async fn model_server(status: u16, body: &str) -> (String, tokio::task::JoinHand
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
-        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let header_end = loop {
             let mut buf = [0; 1024];
             let count = socket.read(&mut buf).await.unwrap();
             assert_ne!(count, 0);
             request.extend_from_slice(&buf[..count]);
+            if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let length = std::str::from_utf8(&request[..header_end])
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        if request.len() < header_end + length {
+            let mut rest = vec![0; header_end + length - request.len()];
+            socket.read_exact(&mut rest).await.unwrap();
         }
         socket
             .write_all(
@@ -1308,6 +1327,54 @@ async fn model_server(status: u16, body: &str) -> (String, tokio::task::JoinHand
             .unwrap();
     });
     (base_url, task)
+}
+
+#[tokio::test]
+async fn slow_ui_receives_the_whole_stream_before_done() {
+    let (mut app, mut rx) = app();
+    app.cfg.root = app.cfg.config_dir.clone(); // Ignore the developer's workspace mcp.json.
+    assert_eq!(app.tx.max_capacity(), 128);
+    let mut body = String::new();
+    let mut expected = String::new();
+    for i in 0..256 {
+        let part = format!("ф{i} ");
+        expected.push_str(&part);
+        let chunk = json!({"choices":[{"delta":{"content":part, "reasoning_content":part}}]});
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    let (url, server) = model_server(200, &body).await;
+    app.cfg.base_url = url;
+    app.client = reqwest::Client::builder().no_proxy().build().unwrap();
+    app.input.set("test streaming");
+    app.submit();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while app.tx.capacity() > 0 {
+            assert!(!app.task.as_ref().unwrap().is_finished());
+            tokio::task::yield_now().await;
+        }
+        assert!(!app.task.as_ref().unwrap().is_finished());
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        while app.running {
+            let event = rx.recv().await.unwrap();
+            match &event {
+                AgentEvent::Text(part) => text.push_str(part),
+                AgentEvent::Reasoning(part) => reasoning.push_str(part),
+                AgentEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+            app.on_agent(event);
+        }
+        assert_eq!(text, expected);
+        assert_eq!(reasoning, expected);
+        assert_eq!(app.history.last().unwrap()["content"], expected);
+        assert!(rx.try_recv().is_err());
+        server.await.unwrap();
+        app.shutdown(&mut rx).await.unwrap();
+    })
+    .await
+    .expect("stream stalled after the UI resumed reading");
 }
 
 #[tokio::test]

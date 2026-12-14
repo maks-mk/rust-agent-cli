@@ -134,7 +134,7 @@ impl Harness {
                 socket.shutdown().await.unwrap();
             }
         });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let consumer = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 black_box(event);

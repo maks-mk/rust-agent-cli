@@ -69,8 +69,8 @@ async fn non_text_event_is_preserved_after_the_burst() {
 
 #[tokio::test]
 async fn idle_gap_leaves_later_enter_for_submission() {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    tx.send(Ok(key(KeyCode::Char('b')))).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(Ok(key(KeyCode::Char('b')))).await.unwrap();
     let mut events = stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|event| (event, rx))
     })
@@ -81,7 +81,7 @@ async fn idle_gap_leaves_later_enter_for_submission() {
             .unwrap(),
         vec![Event::Paste("ab".into())]
     );
-    tx.send(Ok(key(KeyCode::Enter))).unwrap();
+    tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
     let enter = events.next().await.unwrap().unwrap();
     assert_eq!(
         collect_burst(&mut events, enter).await.unwrap(),

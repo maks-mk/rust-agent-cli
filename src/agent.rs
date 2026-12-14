@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 mod images;
 pub(crate) mod shell_stream;
@@ -291,7 +291,21 @@ pub enum AgentEvent {
     Notice(String),
 }
 
-pub type Tx = UnboundedSender<AgentEvent>;
+pub type Tx = mpsc::Sender<AgentEvent>;
+pub type Rx = mpsc::Receiver<AgentEvent>;
+
+const EVENT_CAPACITY: usize = 128;
+
+/// Drain the receiver concurrently with `run_turn` or drop it to disable events.
+/// A slow receiver backpressures the producer without discarding text deltas.
+pub fn event_channel() -> (Tx, Rx) {
+    mpsc::channel(EVENT_CAPACITY)
+}
+
+// Drop cannot await capacity. Reserve before starting the guarded operation so
+// cancellation can publish its final event synchronously, even with a full queue.
+// A closed receiver means the caller is running without a UI.
+type EventSlot<'a> = Option<mpsc::Permit<'a, AgentEvent>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -334,15 +348,15 @@ impl TokenUsage {
 // Providers can repeat cumulative usage snapshots. Keep only the latest one,
 // and preserve measured usage even if the stream fails or its task is aborted.
 struct UsageReport<'a> {
-    tx: &'a Tx,
+    slot: EventSlot<'a>,
     latest: Option<TokenUsage>,
     complete: bool,
 }
 
 impl Drop for UsageReport<'_> {
     fn drop(&mut self) {
-        if let Some(usage) = self.latest {
-            let _ = self.tx.send(AgentEvent::Usage {
+        if let (Some(slot), Some(usage)) = (self.slot.take(), self.latest) {
+            slot.send(AgentEvent::Usage {
                 usage,
                 complete: self.complete,
             });
@@ -391,20 +405,21 @@ impl Completion {
 // Keep every advertised tool call paired, even if the task is dropped mid-batch.
 struct ToolBatch<'a> {
     history: &'a mut Vec<Value>,
-    tx: &'a Tx,
+    image_slot: EventSlot<'a>,
     first_result: usize,
     image_messages: Vec<Option<Value>>,
 }
 
 impl ToolBatch<'_> {
-    fn start(&mut self, index: usize) {
+    async fn start(&mut self, index: usize, tx: &Tx) {
+        let slot = tx.reserve().await.ok();
         self.history[self.first_result + index]["content"] = json!(
             "Interrupted before a result was recorded. The action may be incomplete; inspect its state before retrying."
         );
-        self.sync_result(index);
+        self.sync_result(index, slot);
     }
 
-    fn record(&mut self, index: usize, call: &ToolCall, output: ToolOutput) {
+    fn record(&mut self, index: usize, call: &ToolCall, output: ToolOutput<'_>) {
         self.history[self.first_result + index]["content"] = Value::String(output.content);
         if !output.images.is_empty() {
             let mut parts = vec![json!({
@@ -414,12 +429,13 @@ impl ToolBatch<'_> {
             parts.extend(output.images);
             self.image_messages[index] = Some(json!({"role": "user", "content": parts}));
         }
-        self.sync_result(index);
+        self.sync_result(index, output.result_slot);
     }
 
-    fn sync_result(&self, index: usize) {
+    fn sync_result(&self, index: usize, slot: EventSlot<'_>) {
+        let Some(slot) = slot else { return };
         let start = self.first_result + index;
-        let _ = self.tx.send(AgentEvent::HistoryPatch {
+        slot.send(AgentEvent::HistoryPatch {
             start,
             end: start + 1,
             messages: vec![self.history[start].clone()],
@@ -434,7 +450,10 @@ impl Drop for ToolBatch<'_> {
         let start = self.history.len();
         self.history.extend(self.image_messages.drain(..).flatten());
         if self.history.len() > start {
-            let _ = self.tx.send(AgentEvent::HistoryPatch {
+            let Some(slot) = self.image_slot.take() else {
+                return;
+            };
+            slot.send(AgentEvent::HistoryPatch {
                 start,
                 end: start,
                 messages: self.history[start..].to_vec(),
@@ -571,6 +590,8 @@ pub(crate) fn tools_schema(mcp: &McpManager) -> Value {
 
 // ───────────────────────────────── main loop ────────────────────────────────
 
+/// Run one turn with a dedicated [`event_channel`]. Consume events concurrently
+/// or drop the receiver before calling this function to run without a UI.
 pub async fn run_turn(
     client: &reqwest::Client,
     cfg: &Config,
@@ -579,37 +600,48 @@ pub async fn run_turn(
     auto: &Arc<AtomicBool>,
     mcp_shared: &Arc<tokio::sync::Mutex<McpManager>>,
 ) -> Result<Vec<Value>> {
+    // Leave room for the app's terminal event, one image patch per batch,
+    // two slots per active tool and at least one progress/approval event.
+    if tx.max_capacity() < 2 * MAX_PARALLEL_TOOL_CALLS + 3 && !tx.is_closed() {
+        bail!("agent event channel too small; use agent::event_channel()");
+    }
     // Hold the MCP manager only while loading it and taking the tool schema.
     // Keeping the lock for the whole turn would prevent any tool-level concurrency.
-    let tools = {
+    let (tools, warnings) = {
         let mut mcp = mcp_shared.lock().await;
         mcp.ensure_loaded_with_approval(&cfg.config_dir, &cfg.root, tx)
             .await;
-        for warning in mcp.take_warnings() {
-            let _ = tx.send(AgentEvent::Notice(format!("MCP: {warning}")));
-        }
-        tools_schema(&mcp)
+        (tools_schema(&mcp), mcp.take_warnings())
     };
-    let _ = tx.send(AgentEvent::ToolCount(tools.as_array().map_or(0, Vec::len)));
+    for warning in warnings {
+        let _ = tx.send(AgentEvent::Notice(format!("MCP: {warning}"))).await;
+    }
+    let _ = tx
+        .send(AgentEvent::ToolCount(tools.as_array().map_or(0, Vec::len)))
+        .await;
     let system = json!({ "role": "system", "content": system_prompt(cfg) });
     let overhead = estimate_tokens(&system).saturating_add(estimate_tokens(&tools));
     let mut measured: Option<(usize, usize)> = None;
     for _ in 0..cfg.max_steps {
         let mut tokens = context_size(&history, overhead, measured);
-        let _ = tx.send(AgentEvent::ContextUsage {
-            tokens,
-            limit: cfg.context_tokens,
-        });
+        let _ = tx
+            .send(AgentEvent::ContextUsage {
+                tokens,
+                limit: cfg.context_tokens,
+            })
+            .await;
         if cfg.context_tokens > 0 && tokens >= cfg.context_tokens {
             if let Some(compacted) = compress_context(client, cfg, &history, tx).await? {
                 history = compacted;
                 measured = None;
                 tokens = context_size(&history, overhead, measured);
-                let _ = tx.send(AgentEvent::Sync(history.clone()));
-                let _ = tx.send(AgentEvent::ContextUsage {
-                    tokens,
-                    limit: cfg.context_tokens,
-                });
+                let _ = tx.send(AgentEvent::Sync(history.clone())).await;
+                let _ = tx
+                    .send(AgentEvent::ContextUsage {
+                        tokens,
+                        limit: cfg.context_tokens,
+                    })
+                    .await;
             }
         }
         let mut messages = Vec::with_capacity(history.len() + 1);
@@ -628,10 +660,12 @@ pub async fn run_turn(
             history.push(completion.take_assistant_message());
         }
         if completion.calls.is_empty() {
-            let _ = tx.send(AgentEvent::ContextUsage {
-                tokens: context_size(&history, overhead, measured),
-                limit: cfg.context_tokens,
-            });
+            let _ = tx
+                .send(AgentEvent::ContextUsage {
+                    tokens: context_size(&history, overhead, measured),
+                    limit: cfg.context_tokens,
+                })
+                .await;
             return Ok(history);
         }
 
@@ -643,14 +677,16 @@ pub async fn run_turn(
             }));
         }
         let start = first_result - 1;
-        let _ = tx.send(AgentEvent::HistoryPatch {
-            start,
-            end: start,
-            messages: history[start..].to_vec(),
-        });
+        let _ = tx
+            .send(AgentEvent::HistoryPatch {
+                start,
+                end: start,
+                messages: history[start..].to_vec(),
+            })
+            .await;
         let mut batch = ToolBatch {
             history: &mut history,
-            tx,
+            image_slot: tx.reserve().await.ok(),
             first_result,
             image_messages: vec![None; completion.calls.len()],
         };
@@ -664,7 +700,7 @@ pub async fn run_turn(
                 while index < completion.calls.len()
                     && parallel_tool_group(&completion.calls[index]) == Some(group)
                 {
-                    batch.start(index);
+                    batch.start(index, tx).await;
                     index += 1;
                 }
                 let group_end = index;
@@ -686,7 +722,7 @@ pub async fn run_turn(
             } else {
                 // File mutations, unknown tools and MCP calls are barriers: they run one at
                 // a time and never overlap with read or shell batches.
-                batch.start(index);
+                batch.start(index, tx).await;
                 let output = run_tool(&completion.calls[index], cfg, tx, auto, mcp_shared).await;
                 batch.record(index, &completion.calls[index], output);
                 index += 1;
@@ -782,13 +818,13 @@ fn context_size(history: &[Value], overhead: usize, measured: Option<(usize, usi
     }
 }
 
-struct CompressionStatus<'a>(&'a Tx);
+struct CompressionStatus<'a>(EventSlot<'a>);
 
 impl Drop for CompressionStatus<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .send(AgentEvent::ContextCompression { active: false });
+        if let Some(slot) = self.0.take() {
+            slot.send(AgentEvent::ContextCompression { active: false });
+        }
     }
 }
 
@@ -823,8 +859,11 @@ async fn compress_context(
         return Ok(None);
     }
 
-    let _ = tx.send(AgentEvent::ContextCompression { active: true });
-    let _status = CompressionStatus(tx);
+    let status_slot = tx.reserve().await.ok();
+    let _ = tx
+        .send(AgentEvent::ContextCompression { active: true })
+        .await;
+    let _status = CompressionStatus(status_slot);
     let messages = [
         json!({"role": "system", "content": CONTEXT_COMPRESSION_PROMPT}),
         json!({"role": "user", "content": serde_json::to_string(&json!({
@@ -972,7 +1011,7 @@ async fn completion_with_retries(
 ) -> Result<Completion> {
     for attempt in 0..=MAX_COMPLETION_RETRIES {
         if tools.is_some() {
-            let _ = tx.send(AgentEvent::CompletionStart);
+            let _ = tx.send(AgentEvent::CompletionStart).await;
         }
         match stream_completion(client, cfg, messages, tools, tx).await {
             Ok(completion) => return Ok(completion),
@@ -981,14 +1020,16 @@ async fn completion_with_retries(
                     return Err(error);
                 };
                 if tools.is_some() {
-                    let _ = tx.send(AgentEvent::CompletionDiscard);
+                    let _ = tx.send(AgentEvent::CompletionDiscard).await;
                 }
-                let _ = tx.send(AgentEvent::Notice(format!(
-                    "Model request failed: {error:#}. Retry {}/{} in {}s.",
-                    attempt + 1,
-                    MAX_COMPLETION_RETRIES,
-                    delay.as_secs()
-                )));
+                let _ = tx
+                    .send(AgentEvent::Notice(format!(
+                        "Model request failed: {error:#}. Retry {}/{} in {}s.",
+                        attempt + 1,
+                        MAX_COMPLETION_RETRIES,
+                        delay.as_secs()
+                    )))
+                    .await;
                 tokio::time::sleep(delay).await;
             }
         }
@@ -1152,9 +1193,9 @@ async fn stream_completion(
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
     }
-    let _ = tx.send(AgentEvent::UsageStart);
+    let _ = tx.send(AgentEvent::UsageStart).await;
     let mut usage = UsageReport {
-        tx,
+        slot: tx.reserve().await.ok(),
         latest: None,
         complete: false,
     };
@@ -1253,7 +1294,7 @@ async fn stream_completion(
                         if let Some(delta) = v["delta"].as_str().filter(|delta| !delta.is_empty()) {
                             text.push_str(delta);
                             if tools.is_some() {
-                                let _ = tx.send(AgentEvent::Text(delta.to_owned()));
+                                let _ = tx.send(AgentEvent::Text(delta.to_owned())).await;
                             }
                         }
                     }
@@ -1261,7 +1302,7 @@ async fn stream_completion(
                         if let Some(delta) = v["delta"].as_str().filter(|delta| !delta.is_empty()) {
                             reasoning_text.push_str(delta);
                             if tools.is_some() {
-                                let _ = tx.send(AgentEvent::Reasoning(delta.to_owned()));
+                                let _ = tx.send(AgentEvent::Reasoning(delta.to_owned())).await;
                             }
                         }
                     }
@@ -1274,7 +1315,7 @@ async fn stream_completion(
                             if text.is_empty() {
                                 text = response_output_text(&output);
                                 if tools.is_some() && !text.is_empty() {
-                                    let _ = tx.send(AgentEvent::Text(text.clone()));
+                                    let _ = tx.send(AgentEvent::Text(text.clone())).await;
                                 }
                             }
                             responses_output_items = Some(output);
@@ -1323,7 +1364,7 @@ async fn stream_completion(
                 if !t.is_empty() {
                     text.push_str(t);
                     if tools.is_some() {
-                        let _ = tx.send(AgentEvent::Text(t.to_string()));
+                        let _ = tx.send(AgentEvent::Text(t.to_string())).await;
                     }
                 }
             }
@@ -1336,7 +1377,7 @@ async fn stream_completion(
                 if !r.is_empty() {
                     reasoning_text.push_str(r);
                     if tools.is_some() {
-                        let _ = tx.send(AgentEvent::Reasoning(r.to_string()));
+                        let _ = tx.send(AgentEvent::Reasoning(r.to_string())).await;
                     }
                 }
             }
@@ -1459,7 +1500,8 @@ fn describe_http_error(status: u16, body: &str) -> String {
 
 type ToolResult = (ToolStatus, String, String); // (status, short summary for UI, content for the model)
 
-struct ToolOutput {
+struct ToolOutput<'a> {
+    result_slot: EventSlot<'a>,
     content: String,
     images: Vec<Value>,
 }
@@ -1489,13 +1531,17 @@ fn shell_timeout_from_args(args: &Value) -> Duration {
     Duration::from_secs(seconds)
 }
 
-async fn run_tool(
+async fn run_tool<'a>(
     call: &ToolCall,
     cfg: &Config,
-    tx: &Tx,
+    tx: &'a Tx,
     auto: &Arc<AtomicBool>,
     mcp_shared: &Arc<tokio::sync::Mutex<McpManager>>,
-) -> ToolOutput {
+) -> ToolOutput<'a> {
+    // After a tool commits, publish ToolEnd and its history patch together
+    // without a cancellation point between them. Only active calls hold slots.
+    let end_slot = tx.reserve().await.ok();
+    let result_slot = tx.reserve().await.ok();
     let is_builtin = matches!(
         call.name.as_str(),
         "read_file" | "read_images" | "write_file" | "edit_file" | "shell"
@@ -1522,17 +1568,22 @@ async fn run_tool(
         match serde_json::from_str(&call.args) {
             Ok(v) => v,
             Err(e) => {
-                let _ = tx.send(AgentEvent::ToolStart {
-                    id: call.id.clone(),
-                    label,
-                    target: "…".into(),
-                });
-                let _ = tx.send(AgentEvent::ToolEnd {
-                    id: call.id.clone(),
-                    status: ToolStatus::Failed,
-                    summary: "Invalid tool arguments".into(),
-                });
+                let _ = tx
+                    .send(AgentEvent::ToolStart {
+                        id: call.id.clone(),
+                        label,
+                        target: "…".into(),
+                    })
+                    .await;
+                if let Some(slot) = end_slot {
+                    slot.send(AgentEvent::ToolEnd {
+                        id: call.id.clone(),
+                        status: ToolStatus::Failed,
+                        summary: "Invalid tool arguments".into(),
+                    });
+                }
                 return ToolOutput {
+                    result_slot,
                     content: format!(
                         "Error: arguments are not valid JSON ({e}). Retry with valid JSON."
                     ),
@@ -1552,11 +1603,13 @@ async fn run_tool(
         args.to_string()
     };
     let target: String = target.chars().take(180).collect();
-    let _ = tx.send(AgentEvent::ToolStart {
-        id: call.id.clone(),
-        label,
-        target,
-    });
+    let _ = tx
+        .send(AgentEvent::ToolStart {
+            id: call.id.clone(),
+            label,
+            target,
+        })
+        .await;
 
     let mut images = Vec::new();
     let (status, summary, content) = match call.name.as_str() {
@@ -1575,14 +1628,16 @@ async fn run_tool(
                 true
             } else {
                 let (reply, response) = oneshot::channel();
-                let _ = tx.send(AgentEvent::ToolApproval {
-                    id: call.id.clone(),
-                    prompt: format!(
-                        "Call MCP tool {other}?\nArguments:\n{}",
-                        serde_json::to_string_pretty(&args).unwrap_or_default()
-                    ),
-                    reply,
-                });
+                let _ = tx
+                    .send(AgentEvent::ToolApproval {
+                        id: call.id.clone(),
+                        prompt: format!(
+                            "Call MCP tool {other}?\nArguments:\n{}",
+                            serde_json::to_string_pretty(&args).unwrap_or_default()
+                        ),
+                        reply,
+                    })
+                    .await;
                 match response.await {
                     Ok(Approval::Yes) => true,
                     Ok(Approval::Always) => {
@@ -1618,12 +1673,18 @@ async fn run_tool(
         ),
     };
 
-    let _ = tx.send(AgentEvent::ToolEnd {
-        id: call.id.clone(),
-        status,
-        summary,
-    });
-    ToolOutput { content, images }
+    if let Some(slot) = end_slot {
+        slot.send(AgentEvent::ToolEnd {
+            id: call.id.clone(),
+            status,
+            summary,
+        });
+    }
+    ToolOutput {
+        result_slot,
+        content,
+        images,
+    }
 }
 
 fn fail(msg: String) -> ToolResult {
@@ -1890,11 +1951,13 @@ async fn write_file(
             "{} {rel} ({n_lines} lines)?\n{review}",
             if existed { "Overwrite" } else { "Create" }
         );
-        let _ = tx.send(AgentEvent::ToolApproval {
-            id: id.to_string(),
-            prompt,
-            reply: rtx,
-        });
+        let _ = tx
+            .send(AgentEvent::ToolApproval {
+                id: id.to_string(),
+                prompt,
+                reply: rtx,
+            })
+            .await;
         match rrx.await {
             Ok(Approval::Yes) => {}
             Ok(Approval::Always) => auto.store(true, Ordering::Relaxed),
@@ -1985,10 +2048,12 @@ async fn edit_file(
     let (diff, _, _) = full_diff(Some(&old_text), &new_text);
     let review = file_review(&diff, Some(&old_text), &new_text);
     let diff = make_diff(diff);
-    let _ = tx.send(AgentEvent::ToolDiff {
-        id: id.to_string(),
-        diff,
-    });
+    let _ = tx
+        .send(AgentEvent::ToolDiff {
+            id: id.to_string(),
+            diff,
+        })
+        .await;
 
     let rel = workspace_path_label(&cfg.root, &full);
     let noun = if replace_all {
@@ -2000,11 +2065,13 @@ async fn edit_file(
     if !auto.load(Ordering::Relaxed) {
         let (rtx, rrx) = oneshot::channel();
         let prompt = format!("Edit {rel} (replace {noun})?\n{review}");
-        let _ = tx.send(AgentEvent::ToolApproval {
-            id: id.to_string(),
-            prompt,
-            reply: rtx,
-        });
+        let _ = tx
+            .send(AgentEvent::ToolApproval {
+                id: id.to_string(),
+                prompt,
+                reply: rtx,
+            })
+            .await;
         match rrx.await {
             Ok(Approval::Yes) => {}
             Ok(Approval::Always) => auto.store(true, Ordering::Relaxed),
@@ -2063,22 +2130,26 @@ async fn shell(
     // The approval prompt carries the complete command and its timeout. The chat
     // preview is deliberately bounded and explicitly labels any omitted tail.
     let diff = shell_preview(command);
-    let _ = tx.send(AgentEvent::ToolDiff {
-        id: id.to_string(),
-        diff,
-    });
+    let _ = tx
+        .send(AgentEvent::ToolDiff {
+            id: id.to_string(),
+            diff,
+        })
+        .await;
 
     if !auto.load(Ordering::Relaxed) {
         let (rtx, rrx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::ToolApproval {
-            id: id.to_string(),
-            prompt: if background {
-                format!("Run in the background: {command}")
-            } else {
-                format!("Run (timeout: {} seconds): {command}", timeout.as_secs())
-            },
-            reply: rtx,
-        });
+        let _ = tx
+            .send(AgentEvent::ToolApproval {
+                id: id.to_string(),
+                prompt: if background {
+                    format!("Run in the background: {command}")
+                } else {
+                    format!("Run (timeout: {} seconds): {command}", timeout.as_secs())
+                },
+                reply: rtx,
+            })
+            .await;
         match rrx.await {
             Ok(Approval::Yes) => {}
             Ok(Approval::Always) => auto.store(true, Ordering::Relaxed),
@@ -2099,10 +2170,12 @@ async fn shell(
     }
 
     let (updates, receiver) = watch::channel(String::new());
-    let _ = tx.send(AgentEvent::ShellStream {
-        id: id.to_string(),
-        updates: receiver,
-    });
+    let _ = tx
+        .send(AgentEvent::ShellStream {
+            id: id.to_string(),
+            updates: receiver,
+        })
+        .await;
     let run = match shell_output_streaming(command, &cfg.root, timeout, Some(updates)).await {
         Ok(run) => run,
         Err(e) => return fail(format!("command failed: {e:#}")),
@@ -2141,6 +2214,7 @@ async fn shell(
 /// These calls only look at the jobs of this agent process, so they run without
 /// an approval and without a command.
 async fn shell_background_action(id: &str, action: &str, args: &Value, tx: &Tx) -> ToolResult {
+    let output_slot = tx.reserve().await.ok();
     let (summary, content) = match action {
         "list" => {
             let jobs = background::list().await;
@@ -2203,24 +2277,29 @@ async fn shell_background_action(id: &str, action: &str, args: &Value, tx: &Tx) 
         }
     };
 
-    let _ = tx.send(AgentEvent::ToolOutput {
-        id: id.to_string(),
-        output: shell_output_for_ui(&content),
-    });
+    if let Some(slot) = output_slot {
+        slot.send(AgentEvent::ToolOutput {
+            id: id.to_string(),
+            output: shell_output_for_ui(&content),
+        });
+    }
     (ToolStatus::Ok, summary, content)
 }
 
 /// Start a command as a detached background job and report its id.
 async fn start_background_job(id: &str, command: &str, cfg: &Config, tx: &Tx) -> ToolResult {
+    let output_slot = tx.reserve().await.ok();
     match background::start(command, &cfg.root).await {
         Ok(job) => {
-            let _ = tx.send(AgentEvent::ToolOutput {
-                id: id.to_string(),
-                output: shell_output_for_ui(&format!(
-                    "job: {}\npid: {}\nlog: {}",
-                    job.id, job.pid, job.log_rel
-                )),
-            });
+            if let Some(slot) = output_slot {
+                slot.send(AgentEvent::ToolOutput {
+                    id: id.to_string(),
+                    output: shell_output_for_ui(&format!(
+                        "job: {}\npid: {}\nlog: {}",
+                        job.id, job.pid, job.log_rel
+                    )),
+                });
+            }
             let content = format!(
                 "{}\nThe job keeps running after this call. Use background_action \"status\" with \
                  background_id \"{}\" to check it, \"stop\" to end it, or read the log file.",

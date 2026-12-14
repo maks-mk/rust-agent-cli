@@ -122,7 +122,7 @@ fn usage(prompt: u64, completion: u64, cached: Option<u64>) -> TokenUsage {
 }
 
 pub(super) fn app() -> App {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     App::new(config(), tx).expect("app")
 }
 

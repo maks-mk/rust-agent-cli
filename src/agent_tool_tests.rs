@@ -9,7 +9,7 @@ async fn file_tools_accept_absolute_workspace_paths_and_return_relative_paths() 
         .join("absolute.txt")
         .to_string_lossy()
         .to_string();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let auto = Arc::new(AtomicBool::new(true));
     let (status, _, result) = write_file(
         "write",
@@ -59,7 +59,7 @@ async fn write_file_reports_line_count_without_emitting_content_to_history() {
             } else if path.exists() {
                 std::fs::remove_file(&path).unwrap();
             }
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = crate::agent::event_channel();
             let (status, summary, result) = write_file(
                 "write",
                 &json!({"path":"write-summary.txt", "content":content}),
@@ -93,7 +93,7 @@ async fn file_approval_contains_full_diff_not_just_preview() {
         if tool != "create" {
             std::fs::write(&path, &old).unwrap();
         }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let args = json!({"path":"review.txt", "content":new, "old_string":old, "new_string":new});
         let task = tokio::spawn(async move {
             let auto = Arc::new(AtomicBool::new(false));
@@ -139,7 +139,7 @@ async fn approval_rejects_concurrent_writes_edits_deletion_and_creation() {
             let api = MockApi::start(vec![]).await;
             let cfg = api.cfg.clone();
             let path = cfg.root.join("note.txt");
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = crate::agent::event_channel();
             let task = tokio::spawn(async move {
                 let args = json!({"path":"note.txt", "content":"new", "old_string":"test content", "new_string":"new"});
                 let auto = Arc::new(AtomicBool::new(false));
@@ -178,7 +178,7 @@ async fn approval_rejects_concurrent_writes_edits_deletion_and_creation() {
     // An empty file that appeared while approval waited is still a conflict.
     let api = MockApi::start(vec![]).await;
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         write_file(
             "new",
@@ -209,7 +209,7 @@ async fn edit_file_returns_applied_diff_with_context_and_line_numbers() {
     let old = "first\nsecond\nold value\nfourth\nfifth\nsixth\n";
     let new = old.replace("old value", "new value\nextra value");
     std::fs::write(api.cfg.root.join("note.txt"), old).unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let (status, summary, content) = edit_file(
         "edit",
         &json!({"path":"note.txt", "old_string":"old value", "new_string":"new value\nextra value"}),
@@ -247,7 +247,7 @@ async fn edit_file_replace_all_returns_separate_hunks_and_accurate_totals() {
     let old = format!("before\nold\n{middle}old\nafter\n");
     let new = old.replace("old", "new\nextra");
     std::fs::write(api.cfg.root.join("note.txt"), &old).unwrap();
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     let (status, summary, content) = edit_file(
         "edit",
         &json!({"path":"note.txt", "old_string":"old", "new_string":"new\nextra", "replace_all":true}),
@@ -279,7 +279,7 @@ async fn edit_file_replace_all_returns_separate_hunks_and_accurate_totals() {
 #[tokio::test]
 async fn edit_file_diff_handles_deletion_same_line_matches_unicode_crlf_and_eof() {
     let api = MockApi::start(vec![]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     for (old, find, replacement, expected_diff, metadata) in [
         ("remove\n", "remove\n", "", "@@ -1 +0,0 @@\n-remove\n", "final newline: old=true, new=false"),
         ("first\nremove\nlast\n", "remove\n", "", "-remove\n last\n", "final newline: old=true, new=true"),
@@ -311,7 +311,7 @@ async fn edit_file_diff_handles_deletion_same_line_matches_unicode_crlf_and_eof(
 #[tokio::test]
 async fn edit_file_truncates_diff_without_truncating_the_actual_edit() {
     let api = MockApi::start(vec![]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     for (old, new) in [
         ("old\n".repeat(300), "new\n".repeat(300)),
         (
@@ -355,7 +355,7 @@ async fn edit_file_truncates_diff_without_truncating_the_actual_edit() {
 #[tokio::test]
 async fn edit_file_failures_do_not_claim_an_applied_diff() {
     let api = MockApi::start(vec![]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     for args in [
         json!({"path":"missing.txt", "old_string":"a", "new_string":"b"}),
         json!({"path":"note.txt", "old_string":"missing", "new_string":"b"}),
@@ -385,7 +385,7 @@ async fn edit_file_diff_reaches_the_next_model_request_without_an_extra_read() {
         sse(vec![delta(json!({"tool_calls":[{"index":0, "id":"edit", "function":{"name":"edit_file", "arguments":"{\"path\":\"note.txt\",\"old_string\":\"test content\",\"new_string\":\"changed content\"}"}}]}))]),
         sse(vec![delta(json!({"content":"Done"}))]),
     ]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     let history = run_turn(
         &reqwest::Client::new(),
         &api.cfg,
@@ -426,7 +426,7 @@ async fn edit_file_diff_reaches_the_next_model_request_without_an_extra_read() {
 #[tokio::test]
 async fn read_then_exact_edit_preserves_line_endings_and_eof() {
     let api = MockApi::start(vec![]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     for content in [
         "one\r\ntwo\r\n",
         "one\ntwo",
@@ -542,7 +542,7 @@ async fn writes_commit_only_on_approval_and_clean_up_temporary_files() {
         1
     );
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         write_file(
             "deny",
@@ -571,7 +571,7 @@ async fn cancelling_tool_batch_preserves_completed_and_pairs_unfinished_calls() 
     let calls: Vec<_> = (0..3).map(|i| json!({"index":i, "id":format!("call_{i}"), "function":{"name":"write_file", "arguments":json!({"path":format!("file_{i}"), "content":"completed"}).to_string()}})).collect();
     let api = MockApi::start(vec![sse(vec![delta(json!({"tool_calls":calls}))])]).await;
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         run_turn(
             &reqwest::Client::new(),
@@ -671,7 +671,7 @@ printf '%s\n' 'shell-{index}-completed'
         sse(vec![delta(json!({"content":"Done"}))]),
     ])
     .await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = timeout(
         Duration::from_secs(40),
         run_turn(
@@ -879,7 +879,7 @@ async fn shell_drains_both_streams_with_bounded_capture() {
     .unwrap();
     assert_eq!(short.text(), "short");
     assert_eq!(short.total, 5);
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     let result = shell(
         "out",
         &json!({"command":command}),
@@ -897,7 +897,7 @@ async fn shell_drains_both_streams_with_bounded_capture() {
 #[tokio::test]
 async fn shell_exit_status_preserves_both_streams_for_the_model() {
     let api = MockApi::start(vec![]).await;
-    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _) = crate::agent::event_channel();
     let auto = Arc::new(AtomicBool::new(true));
     for (code, expected, summary) in [
         (0, ToolStatus::Ok, "Done · exit 0"),
@@ -933,7 +933,7 @@ async fn shell_tool_formats_empty_and_ansi_output_with_exit_code() {
         } else {
             format!("printf '\\033[32;1m{label}\\033[0m'; exit {code}")
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let (status, _, content) =
             shell("format", &json!({"command": command}), &api.cfg, &tx, &auto).await;
         assert_eq!(
@@ -969,7 +969,7 @@ async fn shell_tool_gives_the_model_the_full_output_and_the_user_the_tail() {
     } else {
         "for i in $(seq 1 25); do echo line-$i; done"
     };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let (status, _, content) = shell(
         "output",
         &json!({"command": command}),
@@ -1002,7 +1002,7 @@ async fn shell_preview_is_cut_while_the_approval_prompt_keeps_the_full_command()
     let cfg = api.cfg.clone();
     let tail = "x".repeat(MAX_SHELL_UI_ARG_CHARS + 40);
     let command = format!("echo {tail}");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         let auto = Arc::new(AtomicBool::new(false));
         shell("preview", &json!({"command": command}), &cfg, &tx, &auto).await
@@ -1087,7 +1087,7 @@ async fn shell_cancellation_and_timeout_stop_descendants() {
 async fn background_start_needs_approval() {
     let api = MockApi::start(vec![]).await;
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let args = json!({"command": "echo background-approval", "background": true});
     let task = tokio::spawn(async move {
         let auto = Arc::new(AtomicBool::new(false));
@@ -1114,7 +1114,7 @@ async fn background_start_needs_approval() {
 #[tokio::test]
 async fn shell_sanitizes_captured_output_for_model_and_ui() {
     let api = MockApi::start(vec![]).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let command = if cfg!(windows) {
         "[Console]::Write(([char]27) + '[2J' + ([char]27) + '[1;1HANSI-SPAM' + ([char]13) + ([char]27) + '[31mred' + ([char]27) + '[0m' + ([char]10)); [Console]::Error.Write(([char]27) + ']0;title' + ([char]7) + 'stderr-ok' + ([char]10))"
     } else {
@@ -1165,7 +1165,7 @@ async fn shell_children_cannot_write_directly_to_console() {
 async fn background_actions_do_not_need_approval() {
     let api = MockApi::start(vec![]).await;
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let args = json!({"background_action": "list"});
     let task = tokio::spawn(async move {
         let auto = Arc::new(AtomicBool::new(false));
@@ -1190,7 +1190,7 @@ async fn background_actions_do_not_need_approval() {
 async fn background_start_writes_a_log_file_inside_the_workspace() {
     let api = MockApi::start(vec![]).await;
     let cfg = api.cfg.clone();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let args = json!({"command": "echo background-started", "background": true});
     let auto = Arc::new(AtomicBool::new(true));
     let (status, summary, content) = shell("bg", &args, &cfg, &tx, &auto).await;
@@ -1202,7 +1202,7 @@ async fn background_start_writes_a_log_file_inside_the_workspace() {
     let logs = std::fs::read_dir(&logs).unwrap().count();
     assert!(logs >= 1, "the job log is missing in the workspace");
     // The detached job reports its state without an approval.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let args = json!({"background_action": "list"});
     let auto = Arc::new(AtomicBool::new(false));
     let (status, _, _) = shell("bg", &args, &cfg, &tx, &auto).await;

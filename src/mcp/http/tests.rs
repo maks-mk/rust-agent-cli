@@ -194,7 +194,7 @@ async fn discovery_server(pages: Vec<Value>) -> (Mock, McpServer) {
     }));
     let mock = Mock::start(replies).await;
     let server = HttpServer::connect(&json!({"url":mock.url})).await.unwrap();
-    (mock, McpServer::Http(server))
+    (mock, McpServer::Http(Box::new(server)))
 }
 
 #[tokio::test]
@@ -303,7 +303,9 @@ async fn tool_discovery_deadline_covers_waiting_for_next_page() {
         let mut byte = [0];
         let _ = socket.read(&mut byte).await;
     });
-    let mut server = McpServer::Http(HttpServer::connect(&json!({"url":url})).await.unwrap());
+    let mut server = McpServer::Http(Box::new(
+        HttpServer::connect(&json!({"url":url})).await.unwrap(),
+    ));
     let result = timeout(
         Duration::from_secs(5),
         server.list_tools_with_timeout("remote", Duration::from_millis(100)),

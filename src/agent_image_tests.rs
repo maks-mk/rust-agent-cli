@@ -162,7 +162,7 @@ async fn image_tool_sends_visual_parts_after_all_parallel_tool_replies() {
     ])
     .await;
     image_file(&api.cfg, "sample.png", ImageFormat::Png);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = run_turn(
         &reqwest::Client::new(),
         &api.cfg,
@@ -228,7 +228,7 @@ async fn compression_omits_image_payload_and_retains_complete_latest_group() {
         if !retain_images {
             history.push(json!({"role":"assistant", "content":"Image inspected"}));
         }
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let compressed = compress_context(&reqwest::Client::new(), &api.cfg, &history, &tx)
             .await
             .unwrap()
@@ -273,7 +273,7 @@ async fn cancelling_after_image_read_preserves_visuals_and_tool_pairs() {
     let api = MockApi::start(vec![sse(vec![delta(json!({"tool_calls":calls}))])]).await;
     image_file(&api.cfg, "sample.png", ImageFormat::Png);
     let cfg = api.cfg.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         run_turn(
             &reqwest::Client::new(),

@@ -1256,14 +1256,14 @@ impl App {
         let mcp = self.mcp.clone();
 
         self.task = Some(tokio::spawn(async move {
-            match agent::run_turn(&client, &cfg, hist, &tx, &auto, &mcp).await {
-                Ok(h) => {
-                    let _ = tx.send(AgentEvent::Done(h));
-                }
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
-                }
-            }
+            let Ok(terminal) = tx.reserve().await else {
+                return;
+            };
+            let event = match agent::run_turn(&client, &cfg, hist, &tx, &auto, &mcp).await {
+                Ok(h) => AgentEvent::Done(h),
+                Err(e) => AgentEvent::Error(format!("{e:#}")),
+            };
+            terminal.send(event);
         }));
     }
 
@@ -1422,10 +1422,7 @@ impl App {
         }
     }
 
-    pub async fn shutdown(
-        &mut self,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    ) -> Result<()> {
+    pub async fn shutdown(&mut self, rx: &mut agent::Rx) -> Result<()> {
         self.model_menu = None;
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1449,10 +1446,7 @@ impl App {
         self.cancelling = true;
     }
 
-    pub async fn finish_cancel(
-        &mut self,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    ) {
+    pub async fn finish_cancel(&mut self, rx: &mut agent::Rx) {
         if !self.cancelling {
             return;
         }

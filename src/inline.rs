@@ -18,7 +18,6 @@ use std::{
     io::{self, Write},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
 
 type Console = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -35,7 +34,7 @@ fn restore_terminal() {
 }
 
 pub async fn start(cfg: agent::Config) -> Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = agent::event_channel();
     let mut app = app::App::new(cfg, tx)?;
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -77,11 +76,7 @@ fn frame_log() -> Option<std::fs::File> {
         .ok()
 }
 
-async fn run(
-    terminal: &mut Console,
-    app: &mut app::App,
-    rx: &mut mpsc::UnboundedReceiver<agent::AgentEvent>,
-) -> Result<()> {
+async fn run(terminal: &mut Console, app: &mut app::App, rx: &mut agent::Rx) -> Result<()> {
     let mut events = EventStream::new();
     let mut dirty = true;
     let mut last_frame = Instant::now() - Duration::from_millis(34);
@@ -127,7 +122,11 @@ async fn run(
             },
             Some(msg) = rx.recv() => {
                 app.on_agent(msg);
-                while let Ok(msg) = rx.try_recv() { app.on_agent(msg); }
+                // Return to select regularly even if the producer keeps refilling the queue.
+                for _ in 1..32 {
+                    let Ok(msg) = rx.try_recv() else { break };
+                    app.on_agent(msg);
+                }
                 dirty = true;
             },
             _ = shell_tick.tick(), if app.has_shell_streams() => {

@@ -34,11 +34,11 @@ fn tool_results_send_only_changed_messages() {
         json!({"role": "tool", "tool_call_id": "second", "content": "pending"}),
     ];
     let mut mirrored = history.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     {
         let mut batch = ToolBatch {
             history: &mut history,
-            tx: &tx,
+            image_slot: tx.try_reserve().ok(),
             first_result: 2,
             image_messages: vec![None, None],
         };
@@ -52,6 +52,7 @@ fn tool_results_send_only_changed_messages() {
                 index,
                 &call,
                 ToolOutput {
+                    result_slot: Some(tx.try_reserve().unwrap()),
                     content: format!("result {index}"),
                     images: vec![],
                 },
@@ -300,7 +301,7 @@ async fn retries_transient_http_and_disconnected_requests() {
             true,
         )
         .await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let result = timeout(
             Duration::from_secs(10),
             completion_with_retries(
@@ -363,7 +364,7 @@ async fn recover_chunked_stream_eof_without_reusing_partial_output() {
         false,
     )
     .await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let result = timeout(
         Duration::from_secs(10),
         completion_with_retries(
@@ -437,7 +438,7 @@ async fn recover_inference_engine_abort_from_http_and_sse() {
         )
         .await;
         api.cfg.api_mode = mode;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let result = timeout(
             Duration::from_secs(10),
             completion_with_retries(
@@ -484,7 +485,7 @@ async fn permanent_http_errors_and_limits_are_not_retried() {
         ),
     ] {
         let mut api = MockApi::start_scripted(vec![(status, body, headers)], 16 * 1024, true).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         assert!(
             completion_with_retries(&reqwest::Client::new(), &api.cfg, &[], None, &tx)
                 .await
@@ -505,7 +506,7 @@ async fn permanent_http_errors_and_limits_are_not_retried() {
 #[tokio::test]
 async fn retries_stop_after_four_attempts() {
     let mut api = MockApi::start_with_options(vec!["unavailable".into(); 4], 503, 1024, true).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let error = timeout(
         Duration::from_secs(20),
         completion_with_retries(&reqwest::Client::new(), &api.cfg, &[], None, &tx),
@@ -539,7 +540,7 @@ async fn broken_stream_retries_without_replaying_tools_and_keeps_usage() {
         incomplete,
         sse(vec![delta(json!({"content":"complete"})), usage(20, 3)]),
     ]).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = run_turn(
         &reqwest::Client::new(),
         &api.cfg,
@@ -570,7 +571,8 @@ async fn broken_stream_retries_without_replaying_tools_and_keeps_usage() {
 
 async fn limited_completion(response: String) -> Result<Completion> {
     let mut api = MockApi::start_with_options(vec![response], 200, 16 * 1024, false).await;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = crate::agent::event_channel();
+    drop(rx);
     let result = timeout(
         Duration::from_secs(10),
         stream_completion(&reqwest::Client::new(), &api.cfg, &[], None, &tx),
@@ -708,7 +710,7 @@ async fn http_error_body_is_bounded_with_or_without_content_length() {
             let mut api =
                 MockApi::start_with_options(vec!["x".repeat(size)], 429, 1024, content_length)
                     .await;
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = crate::agent::event_channel();
             let error = timeout(
                 Duration::from_secs(10),
                 stream_completion(&reqwest::Client::new(), &api.cfg, &[], None, &tx),
@@ -807,7 +809,7 @@ async fn compression_is_private_syncs_history_and_preserves_parallel_tool_pairs(
         json!({"role":"tool", "tool_call_id":"a", "content":"First result"}),
         json!({"role":"tool", "tool_call_id":"b", "content":"Second result"}),
     ]);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = run_turn(
         &reqwest::Client::new(),
         &api.cfg,
@@ -875,7 +877,7 @@ async fn compression_marks_lossy_boundaries_and_preserves_labels_on_recompressio
         MockApi::start(memories.iter().map(|text| finished_summary(text)).collect()).await;
     let mut original = long_history();
     let latest_user = original.last().unwrap().clone();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
 
     for expected in memories {
         let compressed = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx)
@@ -941,7 +943,7 @@ async fn repeated_compression_uses_latest_request_as_reference_and_merges_prior_
         json!({"role":"assistant", "content":"Implemented changes; verification pending. ".repeat(100), "responses_output_items": [{"type":"message"}]}),
         json!({"role":"assistant", "content":"Next: run the tests"}),
     ];
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let compressed = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx)
         .await
         .unwrap()
@@ -971,7 +973,7 @@ async fn compression_without_user_request_keeps_reference_empty() {
         json!({"role":"assistant", "content":"Earlier results ".repeat(500)}),
         json!({"role":"assistant", "content":"Current state"}),
     ];
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::agent::event_channel();
     let compressed = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx)
         .await
         .unwrap()
@@ -992,7 +994,7 @@ async fn measured_prompt_growth_triggers_compression_after_tools() {
         sse(vec![delta(json!({"content":"Done"})), usage(1500, 2)]),
     ]).await;
     api.cfg.context_tokens = 20_000;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = run_turn(
         &reqwest::Client::new(),
         &api.cfg,
@@ -1030,7 +1032,7 @@ async fn disabled_below_threshold_and_indivisible_context_skip_compression() {
     ] {
         let mut api = MockApi::start(vec![sse(vec![delta(json!({"content":"Done"}))])]).await;
         api.cfg.context_tokens = limit;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let history = run_turn(
             &reqwest::Client::new(),
             &api.cfg,
@@ -1063,7 +1065,7 @@ async fn failed_compression_preserves_history_and_clears_status() {
         let mut api = MockApi::start(vec![response]).await;
         let original = long_history();
         let snapshot = original.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let result = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx).await;
         assert!(result.is_err());
         assert_eq!(original, snapshot);
@@ -1099,7 +1101,7 @@ async fn unconfirmed_compression_preserves_history_without_retrying() {
         api.cfg.context_tokens = 1;
         let original = long_history();
         let mut mirrored = original.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let result = run_turn(
             &reqwest::Client::new(),
             &api.cfg,
@@ -1150,7 +1152,7 @@ async fn responses_compression_requires_completed_event() {
         .await;
         api.cfg.api_mode = ApiMode::Responses;
         let original = long_history();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::agent::event_channel();
         let result = compress_context(&reqwest::Client::new(), &api.cfg, &original, &tx).await;
         if completed {
             let history = result.unwrap().unwrap();
@@ -1175,7 +1177,7 @@ async fn cancelling_compression_clears_status_without_syncing_history() {
     let api = MockApi::start(vec![]).await;
     let mut cfg = api.cfg.clone();
     cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let task = tokio::spawn(async move {
         compress_context(&reqwest::Client::new(), &cfg, &long_history(), &tx).await
     });
@@ -1213,6 +1215,80 @@ fn sse(chunks: Vec<Value>) -> String {
 }
 
 #[tokio::test]
+async fn file_commit_publishes_end_and_history_without_waiting_for_the_ui() {
+    let api = MockApi::start(vec![]).await;
+    let call = ToolCall {
+        id: "write".into(),
+        name: "write_file".into(),
+        args: json!({"path":"result.txt", "content":"saved"}).to_string(),
+    };
+    // Just enough room for the image reservation, ToolStart, ToolEnd and the patch.
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut history = vec![json!({"role":"tool", "tool_call_id":"write"})];
+    let mut batch = ToolBatch {
+        history: &mut history,
+        image_slot: Some(tx.try_reserve().unwrap()),
+        first_result: 0,
+        image_messages: vec![None],
+    };
+    let output = timeout(
+        Duration::from_secs(5),
+        run_tool(
+            &call,
+            &api.cfg,
+            &tx,
+            &Arc::new(AtomicBool::new(true)),
+            &Arc::new(tokio::sync::Mutex::new(McpManager::default())),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tx.capacity(), 0);
+    batch.record(0, &call, output);
+    drop(batch);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolStart { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentEvent::ToolEnd {
+            status: ToolStatus::Ok,
+            ..
+        })
+    ));
+    let mut mirrored = vec![Value::Null];
+    apply_history_event(&mut mirrored, rx.try_recv().unwrap());
+    assert_eq!(mirrored, history);
+    assert!(history[0]["content"].as_str().unwrap().contains("Wrote"));
+    assert_eq!(
+        std::fs::read_to_string(api.cfg.root.join("result.txt")).unwrap(),
+        "saved"
+    );
+}
+
+#[tokio::test]
+async fn turn_finishes_after_event_receiver_is_dropped() {
+    let response = sse(vec![delta(json!({"content":"x"})); EVENT_CAPACITY + 1]);
+    let mut api = MockApi::start_with_options(vec![response], 200, 4096, true).await;
+    let (tx, rx) = event_channel();
+    drop(rx);
+    let history = timeout(
+        Duration::from_secs(5),
+        run_turn(
+            &reqwest::Client::new(),
+            &api.cfg,
+            vec![json!({"role":"user", "content":"hello"})],
+            &tx,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(tokio::sync::Mutex::new(McpManager::default())),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(history[1]["content"], "x".repeat(EVENT_CAPACITY + 1));
+    api.requests().await;
+}
+
+#[tokio::test]
 async fn sse_buffer_handles_unicode_crlf_ignored_lines_and_chunk_boundaries() {
     let response = format!(
         ": comment\r\nevent: message\r\ndata: invalid JSON\r\n\r\ndata: {}\r\n\r\ndata: \r\ndata: {}\n\ndata: [DONE]\r\n\r\n",
@@ -1221,7 +1297,7 @@ async fn sse_buffer_handles_unicode_crlf_ignored_lines_and_chunk_boundaries() {
     );
     for size in [1, 2, 3, 7, 64, 4096] {
         let mut api = MockApi::start_with_options(vec![response.clone()], 200, size, false).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let completion = stream_completion(
             &reqwest::Client::new(),
             &api.cfg,
@@ -1282,7 +1358,7 @@ async fn responses_mode_streams_text_tools_usage_and_reuses_output_items() {
         "name":"read_file", "description":"Read a file",
         "parameters":{"type":"object", "properties":{"path":{"type":"string"}}, "required":["path"]}
     }}]);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let mut completion = stream_completion(
         &reqwest::Client::new(),
         &api.cfg,
@@ -1356,7 +1432,7 @@ async fn reasoning_survives_tool_rounds_and_reloaded_history_without_duplicate_u
         sse(vec![delta(json!({"content": "Next answer"})), cached_usage(50, 11, 25)]),
     ]).await;
     let client = reqwest::Client::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let auto = Arc::new(AtomicBool::new(false));
     let mcp = Arc::new(tokio::sync::Mutex::new(McpManager::default()));
     let history = timeout(
@@ -1444,7 +1520,7 @@ async fn missing_usage_and_reasoning_only_answers_are_preserved() {
         json!({"reasoning_content": "Thinking only"}),
     )])])
     .await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let history = timeout(
         Duration::from_secs(10),
         run_turn(
@@ -1482,7 +1558,7 @@ async fn stream_error_retains_measured_usage_as_incomplete() {
         json!({"error": {"message": "mock failure"}}),
     ])])
     .await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let result = timeout(
         Duration::from_secs(10),
         stream_completion(
@@ -1523,7 +1599,7 @@ async fn eof_requires_a_completion_marker_and_keeps_partial_usage() {
             .unwrap()
             .to_string();
         let mut api = MockApi::start(vec![response]).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::agent::event_channel();
         let result = timeout(
             Duration::from_secs(10),
             stream_completion(
@@ -1558,11 +1634,11 @@ async fn eof_requires_a_completion_marker_and_keeps_partial_usage() {
 
 #[tokio::test]
 async fn cancellation_reports_latest_usage_only_once_as_incomplete() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(2);
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _report = UsageReport {
-            tx: &tx,
+            slot: Some(tx.reserve().await.unwrap()),
             latest: Some(TokenUsage {
                 prompt_tokens: 12,
                 completion_tokens: 3,
@@ -1571,12 +1647,15 @@ async fn cancellation_reports_latest_usage_only_once_as_incomplete() {
             }),
             complete: false,
         };
+        tx.try_send(AgentEvent::UsageStart).unwrap();
+        assert_eq!(tx.capacity(), 0);
         let _ = ready_tx.send(());
-        std::future::pending::<()>().await;
+        tx.send(AgentEvent::CompletionStart).await.unwrap();
     });
     ready_rx.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::UsageStart)));
     match rx.try_recv().unwrap() {
         AgentEvent::Usage { usage, complete } => {
             assert_eq!(usage.total_tokens, 15);
@@ -1729,7 +1808,7 @@ async fn usage_audit_responses_completed_publishes_usage_before_connection_close
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\ndata: {completed}\n\n").as_bytes()).await.unwrap();
         let _ = released.await;
     });
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let result = timeout(
         Duration::from_secs(1),
         stream_completion(&reqwest::Client::new(), &cfg, &[], None, &tx),

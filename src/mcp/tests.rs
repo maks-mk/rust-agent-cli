@@ -93,7 +93,7 @@ async fn startup_trust_is_snapshot_bound_and_denial_does_not_spawn() {
         json!({"server":{"command":"missing-mcp-test-command", "policy":{"read_only":false}}});
     std::fs::write(&path, config.to_string()).unwrap();
     let mut manager = McpManager::default();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let answer = async {
         let AgentEvent::McpApproval { prompt, reply } = rx.recv().await.unwrap() else {
             panic!("expected trust request")
@@ -277,7 +277,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         config[key] = json!({"command":"powershell", "args":["-NoProfile", "-NonInteractive", "-Command", script]});
     }
     std::fs::write(root.join("mcp.json"), config.to_string()).unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = crate::agent::event_channel();
     let mut manager = McpManager::default();
     let approve = async {
         for _ in 0..3 {
