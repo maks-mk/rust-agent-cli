@@ -61,6 +61,28 @@ fn only_boolean_read_only_grants_trust_and_prompt_hides_credentials() {
     }
 }
 
+#[test]
+fn stdio_paths_are_relative_to_the_selected_config() {
+    let root = std::env::current_dir().unwrap();
+    let dir = root.join("target/release");
+    let path = dir.join("mcp.json");
+    let program = dir.join("search_mcp/search-rust.exe");
+    for command in ["./search_mcp/search-rust.exe", "search_mcp/search-rust.exe"] {
+        let config = json!({"command": command, "cwd": "workspace"});
+        let resolved = stdio_command(&path, &config).unwrap();
+        assert_eq!(resolved, program);
+        let prompt = server_approval_prompt(&path, &root, "search_web", &config);
+        assert!(prompt.contains(&format!("Command: {resolved:?}")));
+        assert!(prompt.contains(&root.join("workspace").display().to_string()));
+    }
+    let local = json!({"command": "./server"});
+    assert_eq!(stdio_command(&path, &local).unwrap(), dir.join("server"));
+    for command in [PathBuf::from("npx"), root.join("bin/server")] {
+        let config = json!({"command": command});
+        assert_eq!(stdio_command(&path, &config).unwrap(), command);
+    }
+}
+
 #[tokio::test]
 async fn startup_trust_is_snapshot_bound_and_denial_does_not_spawn() {
     std::fs::create_dir_all("target").unwrap();
@@ -167,7 +189,7 @@ Start-Sleep -Seconds 30
         let config = json!({"command":"powershell", "args":["-NoProfile", "-NonInteractive", "-Command", script]});
         let mut server = timeout(
             Duration::from_secs(10),
-            StdioServer::spawn("test", &config, &root),
+            StdioServer::spawn("test", &config, &root, &root.join("mcp.json")),
         )
         .await
         .unwrap()
@@ -440,7 +462,7 @@ read -r line
     };
     let mut server = timeout(
         Duration::from_secs(10),
-        StdioServer::spawn("test", &config, &root),
+        StdioServer::spawn("test", &config, &root, &root.join("mcp.json")),
     )
     .await
     .unwrap()
@@ -500,7 +522,7 @@ exit 1
     };
     let error = match timeout(
         Duration::from_secs(20),
-        StdioServer::spawn("broken", &config, &root),
+        StdioServer::spawn("broken", &config, &root, &root.join("mcp.json")),
     )
     .await
     .unwrap()

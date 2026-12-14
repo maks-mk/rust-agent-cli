@@ -3,7 +3,7 @@
 use crate::agent::{Config, DiffKind, ToolStatus};
 use crate::app::{App, ChatUsage, Entry, COMMANDS};
 use crate::session::format_timestamp;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
@@ -17,7 +17,6 @@ mod diff;
 const BACKGROUND: Color = Color::Reset;
 const SURFACE: Color = Color::Rgb(30, 30, 30);
 const TEXT: Color = Color::Reset;
-const BORDER: Color = Color::Rgb(80, 80, 80);
 const ACCENT: Color = Color::Rgb(187, 154, 247);
 const USER: Color = Color::Rgb(125, 190, 255);
 const USER_BAR: Color = Color::Rgb(158, 206, 106);
@@ -132,14 +131,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let text_w = (area.width as usize).saturating_sub(4).max(1);
     let (in_lines, cursor) = layout_input(&app.input.buf, app.input.cursor, text_w);
-    let input_h: u16 = if let Some(p) = &app.pending {
-        approval_lines(&p.prompt, area.width.saturating_sub(2) as usize)
-            .len()
-            .saturating_add(4)
-            .min(area.height.saturating_sub(4).max(4) as usize) as u16
-    } else {
-        in_lines.len().clamp(1, 8) as u16 + 2
-    };
 
     let usage_lines = token_usage_lines(
         &app.token_usage,
@@ -151,7 +142,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let footer_h = u16::from(area.height > min_input);
     let usage_h = (usage_lines.len() as u16).min(area.height.saturating_sub(min_input + footer_h));
     let status_h = u16::from(area.height > min_input + footer_h + usage_h);
-    let input_h = input_h.min(area.height.saturating_sub(footer_h + usage_h + status_h));
+    let available = area.height.saturating_sub(footer_h + usage_h + status_h);
+    let input_h = if let Some(p) = &app.pending {
+        approval_lines(&p.prompt, area.width.saturating_sub(2) as usize)
+            .len()
+            .saturating_add(4)
+            .min(area.height.saturating_sub(4).max(4) as usize) as u16
+    } else {
+        // Only reserve a second row if the last chat line and its gap still fit.
+        let min_rows = if available >= 6 { 2 } else { 1 };
+        in_lines.len().clamp(min_rows, 8) as u16 + 2
+    };
+    let input_h = input_h.min(available);
 
     // Command completion and the selectors share a menu band.
     let session_menu = app.session_menu_visible();
@@ -1973,26 +1975,26 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect, lines: &[String], cursor
         return;
     }
 
-    let border = fg(if app.running { BORDER } else { USER });
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(Line::styled(
-            if app.running {
-                " Draft (send after completion) "
-            } else {
-                " Message "
-            },
-            if app.running { muted() } else { fg(USER) },
-        ))
-        .style(fg(USER_TEXT).bg(SURFACE))
-        .border_style(border);
+    let block = Block::default().style(fg(USER_TEXT).bg(SURFACE));
+    let block = if app.running {
+        block.title(Line::styled(" Draft (send after completion) ", muted()))
+    } else {
+        block
+    };
+
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+    let buffer = f.buffer_mut();
+    for y in area.y..area.bottom() {
+        if let Some(cell) = buffer.cell_mut((area.x, y)) {
+            cell.set_char(' ').set_bg(USER);
+        }
+    }
 
     if area.height < 3 || area.width < 5 {
-        f.render_widget(block, area);
         return;
     }
-    let rows = area.height.saturating_sub(2) as usize;
+    let rows = inner.height as usize;
     let (cx, cy) = cursor;
     let start = (cy + 1).saturating_sub(rows);
     let end = (start + rows).min(lines.len());
@@ -2025,7 +2027,7 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect, lines: &[String], cursor
             ]));
         }
     }
-    f.render_widget(Paragraph::new(text).block(block), area);
+    f.render_widget(Paragraph::new(text), inner);
 
     let x = area.x + 1 + 2 + cx as u16;
     let y = area.y + 1 + (cy - start) as u16;

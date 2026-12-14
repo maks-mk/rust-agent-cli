@@ -931,10 +931,33 @@ fn chat_gap_stays_empty_with_long_live_responses() {
 fn short_terminal_omits_gap_to_keep_last_chat_line() {
     let mut app = app();
     app.entries = vec![Entry::Assistant("last-response".into())];
-    let rows = render(&mut app, 80, 7);
+    let buffer = render_buffer(&mut app, 80, 7);
+    let rows = buffer_rows(&buffer);
     assert!(rows[0].contains("last-response"));
     assert!(rows[1].contains("Ready"));
-    assert!(rows[2].contains('╭'));
+    assert_eq!(buffer.cell((0, 2)).unwrap().bg, USER);
+}
+
+#[test]
+fn empty_input_has_two_rows_and_a_full_height_blue_bar() {
+    let buffer = render_buffer(&mut app(), 80, 24);
+    let rows = buffer_rows(&buffer);
+    let top = (0..buffer.area.height)
+        .find(|&y| buffer.cell((0, y)).unwrap().bg == USER)
+        .expect("input");
+    assert!(rows[top as usize].trim().is_empty());
+    assert!(rows[top as usize + 1].contains("Ask anything"));
+    assert!(rows[top as usize + 2].trim().is_empty());
+    assert!(rows[top as usize + 3].trim().is_empty());
+    assert_ne!(buffer.cell((0, top + 4)).unwrap().bg, USER);
+    for y in top..=top + 3 {
+        let left = buffer.cell((0, y)).unwrap();
+        assert_eq!(left.symbol(), " ");
+        assert_eq!(left.bg, USER);
+        let right = buffer.cell((buffer.area.width - 1, y)).unwrap();
+        assert_eq!(right.symbol(), " ");
+        assert_eq!(right.bg, SURFACE);
+    }
 }
 
 #[test]
@@ -944,7 +967,8 @@ fn usage_line_sits_between_the_input_box_and_the_footer() {
         usage: usage(10, 4, Some(2)),
         complete: true,
     });
-    let rows = render(&mut app, 80, 24);
+    let buffer = render_buffer(&mut app, 80, 24);
+    let rows = buffer_rows(&buffer);
 
     let idx = rows
         .iter()
@@ -955,11 +979,7 @@ fn usage_line_sits_between_the_input_box_and_the_footer() {
         "{}",
         rows[idx]
     );
-    assert!(
-        rows[idx - 1].contains('╰'),
-        "expected the input border above the usage line: {:?}",
-        rows[idx - 1]
-    );
+    assert_eq!(buffer.cell((0, idx as u16 - 1)).unwrap().bg, USER);
     assert!(
         rows[idx + 1].contains("enter send"),
         "expected the footer below the usage line: {:?}",
@@ -1118,7 +1138,7 @@ fn short_terminal_keeps_the_input_and_the_usage_visible() {
         "expected a usage row: {rows:?}"
     );
     assert!(
-        rows.iter().any(|r| r.contains("╭")),
+        rows.iter().any(|r| r.contains("Ask anything")),
         "expected the input box: {rows:?}"
     );
 }

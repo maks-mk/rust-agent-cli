@@ -1,7 +1,7 @@
 use super::*;
 use crate::mcp::{server_transport, McpManager, McpServer};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -471,7 +471,8 @@ async fn rejects_invalid_configuration_without_exposing_values() {
     assert!(McpServer::connect(
         "test",
         &json!({ "transport": "sse" }),
-        std::path::Path::new(".")
+        Path::new("."),
+        Path::new("mcp.json"),
     )
     .await
     .is_err());
@@ -729,7 +730,8 @@ async fn streamable_http_aliases_connect() {
         let mut server = McpServer::connect(
             "test",
             &json!({ "url": mock.url, "transport": transport }),
-            std::path::Path::new("."),
+            Path::new("."),
+            Path::new("mcp.json"),
         )
         .await
         .unwrap();
@@ -771,7 +773,7 @@ async fn context7_live() {
     let config = example
         .get("context7")
         .expect("Context7 example is missing");
-    let mut server = McpServer::connect("context7", config, std::path::Path::new("."))
+    let mut server = McpServer::connect("context7", config, Path::new("."), Path::new("mcp.json"))
         .await
         .unwrap();
     let tools = server.list_tools("context7").await.unwrap();

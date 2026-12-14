@@ -160,15 +160,25 @@ impl Drop for StdioOperation<'_> {
     }
 }
 
+// Resolve explicit paths beside mcp.json, leaving bare program names for PATH lookup.
+fn stdio_command(config_path: &Path, config: &Value) -> Option<PathBuf> {
+    let command = config.get("command")?.as_str()?;
+    if command.trim().is_empty() {
+        return None;
+    }
+    let program = Path::new(command);
+    if program.is_relative() && program.components().nth(1).is_some() {
+        return Some(config_path.parent()?.join(program));
+    }
+    Some(program.to_path_buf())
+}
+
 impl StdioServer {
-    async fn spawn(key: &str, config: &Value, root: &Path) -> Result<Self> {
-        let command = config
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+    async fn spawn(key: &str, config: &Value, root: &Path, config_path: &Path) -> Result<Self> {
+        let command = stdio_command(config_path, config)
             .ok_or_else(|| anyhow!("MCP server '{key}' has no command"))?;
 
-        let mut cmd = Command::new(command);
+        let mut cmd = Command::new(&command);
         if let Some(args) = config.get("args").and_then(Value::as_array) {
             for arg in args {
                 if let Some(s) = arg.as_str() {
@@ -204,9 +214,9 @@ impl StdioServer {
         crate::process_output::apply_output_env(&mut cmd);
         #[cfg(windows)]
         crate::process_output::apply_windows_flags(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("could not start MCP server '{key}' ({command})"))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!("could not start MCP server '{key}' ({})", command.display())
+        })?;
         let stdin = child
             .stdin
             .take()
@@ -353,9 +363,11 @@ enum McpServer {
 }
 
 impl McpServer {
-    async fn connect(key: &str, config: &Value, root: &Path) -> Result<Self> {
+    async fn connect(key: &str, config: &Value, root: &Path, config_path: &Path) -> Result<Self> {
         match server_transport(config) {
-            "stdio" => Ok(Self::Stdio(StdioServer::spawn(key, config, root).await?)),
+            "stdio" => Ok(Self::Stdio(
+                StdioServer::spawn(key, config, root, config_path).await?,
+            )),
             "http" | "streamable-http" | "streamable_http" => {
                 Ok(Self::Http(http::HttpServer::connect(config).await?))
             }
@@ -602,7 +614,7 @@ impl McpManager {
                 }
             }
 
-            let mut server = match McpServer::connect(key, entry, root).await {
+            let mut server = match McpServer::connect(key, entry, root, &path).await {
                 Ok(server) => server,
                 Err(e) => {
                     self.processed_servers.insert(key.clone());
@@ -730,8 +742,8 @@ fn server_approval_prompt(path: &Path, root: &Path, key: &str, config: &Value) -
         .unwrap_or_else(|| root.to_path_buf());
     let details = if server_transport(config) == "stdio" {
         format!(
-            "Command: {}\nArguments: {}\nWorking directory: {}\nEnvironment values are hidden.",
-            config.get("command").unwrap_or(&Value::Null),
+            "Command: {:?}\nArguments: {}\nWorking directory: {}\nEnvironment values are hidden.",
+            stdio_command(path, config).unwrap_or_default(),
             config.get("args").unwrap_or(&Value::Null),
             cwd.display()
         )
